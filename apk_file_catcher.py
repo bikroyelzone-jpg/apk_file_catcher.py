@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-APK FILE CATCHER
+APK FILE CATCHER v1.2
 Universal static inspector and file categorizer for APK / XAPK / APKS / ZIP archives.
-Groups entries into Code Files, Asset Files, Model Files, and API Endpoints.
+Groups entries into Code Files, Asset Files, Model Files, and clean API Endpoints.
 """
 
 import argparse
@@ -16,7 +16,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # ================= ANSI PALETTE =================
 G = "\033[38;5;46m"     # Hacker Neon Green
@@ -32,16 +32,17 @@ RST = "\033[0m"
 
 CODE_EXTS = {
     ".dex", ".smali", ".java", ".kt", ".kts", ".py", ".js", ".ts",
-    ".html", ".css", ".xml", ".json", ".yaml", ".yml", ".toml",
+    ".html", ".css", ".json", ".yaml", ".yml", ".toml",
     ".sh", ".so", ".dll", ".lua", ".c", ".cpp", ".h", ".gradle", ".pro"
 }
 
-ASSET_EXTS = {
+NOISE_OR_ASSET_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
     ".ogg", ".wav", ".mp3", ".m4a", ".aac", ".flac",
     ".ttf", ".otf", ".woff", ".woff2",
     ".bundle", ".assets", ".ress", ".pak", ".utoc", ".ucas",
-    ".uasset", ".uexp", ".pck", ".obb", ".bin", ".dat", ".arsc"
+    ".uasset", ".uexp", ".pck", ".obb", ".bin", ".dat", ".arsc",
+    ".version", ".txt", ".md", ".prof", ".profm"
 }
 
 MODEL_EXTS = {
@@ -49,10 +50,23 @@ MODEL_EXTS = {
     ".ply", ".usdz", ".babylon", ".3ds", ".blend"
 }
 
-API_TEXT_EXTS = {
-    ".xml", ".json", ".js", ".ts", ".html", ".txt", ".cfg",
-    ".conf", ".ini", ".properties", ".yaml", ".yml", ".smali", ".dex"
+API_SCAN_EXTS = {
+    ".json", ".js", ".ts", ".html", ".xml", ".cfg",
+    ".conf", ".ini", ".properties", ".yaml", ".yml", ".smali"
 }
+
+NOISE_URL_SUBSTRINGS = (
+    "apache.org/licenses",
+    "schemas.android.com",
+    "w3.org/",
+    "fontello.com",
+    "fontawesome.com",
+    "github.com/google/flatbuffers",
+    "creativecommons.org",
+    "opensource.org",
+    "iana.org",
+    "xmlns.com",
+)
 
 
 def get_search_dirs() -> list[Path]:
@@ -102,10 +116,10 @@ def print_top_header():
 
 
 def print_hacker_env(target_name: str = "NONE"):
-    print(f"\n{DG}┌──[{G}operator@apk-catcher{DG}]──[{C}v{__version__}{DG}]──[{Y}STATIC_INSPECTOR{DG}]")
+    print(f"\n{DG}┌──[{G}operator@apk-catcher{DG}]──[{C}v{__version__}{DG}]──[{Y}CLEAN_INSPECTOR{DG}]")
     print(f"{DG}│ {G}target_apk   :{W} {target_name}")
     print(f"{DG}│ {G}scopes       :{C} CODE / ASSETS / 3D_MODELS / API_ENDPOINTS")
-    print(f"{DG}│ {G}env_state    :{G} READY // SHELL_ACTIVE{RST}")
+    print(f"{DG}│ {G}env_state    :{G} READY // NOISE_FILTER_ACTIVE{RST}")
 
 
 def resolve_apk_path(raw_input: str) -> Path | None:
@@ -161,15 +175,42 @@ def detect_model_by_header(data: bytes, filename: str) -> bool:
     return False
 
 
+def is_noise_file(entry_name: str, ext: str) -> bool:
+    lower_name = entry_name.lower()
+    base_upper = Path(entry_name).stem.upper()
+    if base_upper in {"LICENSE", "NOTICE", "COPYING", "README", "CHANGELOG"}:
+        return True
+    if ext in {".ttf", ".otf", ".woff", ".woff2", ".version"}:
+        return True
+    if lower_name.startswith("meta-inf/") and (ext in {".txt", ".version", ".sf", ".rsa", ".dsa", ".ec"}):
+        return True
+    return False
+
+
+def is_clean_url(url: str) -> bool:
+    cleaned = url.strip(".,;\"')]>")
+    lower = cleaned.lower()
+    if lower.count("http://") + lower.count("https://") > 1:
+        return False
+    if any(bad in lower for bad in NOISE_URL_SUBSTRINGS):
+        return False
+    if len(cleaned) > 180 or len(cleaned) < 10:
+        return False
+    return True
+
+
 def extract_api_endpoints(text: str) -> list[str]:
     found = set()
     urls = re.findall(r"https?://[^\s\"'<>\\)\]}]+", text)
     for u in urls:
-        found.add(u.strip(",;"))
+        if is_clean_url(u):
+            found.add(u.strip(".,;\"')]>"))
 
     paths = re.findall(r"/(?:api|v[1-9]|graphql|oauth|auth|webhook|socket|rest)/[A-Za-z0-9_./\-?=&%]+", text)
     for p in paths:
-        found.add(p.strip(",;"))
+        p_clean = p.strip(".,;\"')]>")
+        if 5 <= len(p_clean) <= 140:
+            found.add(p_clean)
 
     return sorted(found)[:25]
 
@@ -207,17 +248,15 @@ def analyze_apk(apk_path: Path) -> dict:
 
             if detect_model_by_header(sample, entry_name):
                 report["model_files"].append(item)
-            elif ext in CODE_EXTS:
-                report["code_files"].append(item)
-            elif ext in ASSET_EXTS:
+            elif is_noise_file(entry_name, ext) or ext in NOISE_OR_ASSET_EXTS:
                 report["asset_files"].append(item)
+            elif ext in CODE_EXTS or entry_name.startswith("lib/"):
+                report["code_files"].append(item)
             else:
-                if entry_name.startswith(("lib/", "META-INF/")) or ext == "":
-                    report["code_files"].append(item)
-                else:
-                    report["asset_files"].append(item)
+                report["asset_files"].append(item)
 
-            if ext in API_TEXT_EXTS or info.file_size < 2 * 1024 * 1024:
+            # API scan only on relevant config/code/markup files (skip fonts/licenses/binaries)
+            if not is_noise_file(entry_name, ext) and ext in API_SCAN_EXTS and info.file_size < 2 * 1024 * 1024:
                 try:
                     decoded = sample.decode("utf-8", errors="ignore")
                     endpoints = extract_api_endpoints(decoded)
@@ -247,7 +286,7 @@ def print_api_section(api_entries: list[dict], limit: int = 8):
     total_eps = sum(len(x["endpoints"]) for x in api_entries)
     print(f"\n{M}[+] API FILES & ENDPOINTS ({len(api_entries)} files / {total_eps} endpoints){RST}")
     if not api_entries:
-        print(f"  {GR}(no obvious API URLs/routes detected in raw entries){RST}")
+        print(f"  {GR}(no clean API URLs/routes detected in config/code entries){RST}")
         return
     for idx, entry in enumerate(api_entries[:limit], start=1):
         print(f"  {W}{idx:02d}.{RST} {C}{entry['file']}{RST}")
@@ -427,7 +466,6 @@ def parse_args() -> argparse.Namespace:
 
 def main():
     args = parse_args()
-    # Ensure temp directory is clean if needed
     _ = tempfile.gettempdir()
     try:
         run_session(initial_target=args.target, custom_out=args.out)
